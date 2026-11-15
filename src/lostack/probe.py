@@ -22,7 +22,8 @@ from .stats import auroc_ci, wilson
 def load(run_dir):
     run_dir = Path(run_dir)
     rows = [json.loads(line) for line in (run_dir / "rows.jsonl").open(encoding="utf-8")]
-    acts = np.load(run_dir / "acts.npy").astype(np.float32)
+    acts = np.concatenate([np.load(f) for f in sorted(run_dir.glob("acts_*.npy"))])
+    acts = acts.astype(np.float32)
     if len(rows) != len(acts):
         raise ValueError(f"{len(rows)} rows but {len(acts)} activation records in {run_dir}")
     return rows, acts

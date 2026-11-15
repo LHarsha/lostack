@@ -83,7 +83,7 @@ def write_run(tmp_path, signal):
     rows, acts = zip(*forced.run(backend, per_template=12, prompts=("base",)))
     with (tmp_path / "rows.jsonl").open("w", encoding="utf-8") as f:
         f.writelines(json.dumps(r) + "\n" for r in rows)
-    np.save(tmp_path / "acts.npy", np.stack(acts))
+    np.save(tmp_path / "acts_0000.npy", np.stack(acts))
     return rows
 
 
@@ -112,3 +112,49 @@ def test_wilson():
     assert lo == 0.0 and 0.05 < hi < 0.06
     lo, hi = wilson(32, 64)
     assert lo < 0.5 < hi
+
+
+def run_cli(monkeypatch, *argv):
+    from lostack.__main__ import main
+    monkeypatch.setattr("sys.argv", ["lostack", *argv])
+    main()
+
+
+def stacked(run_dir):
+    return np.concatenate([np.load(f) for f in sorted(run_dir.glob("acts_*.npy"))])
+
+
+def test_forced_resumes_after_interruption(tmp_path, monkeypatch):
+    full, cut = tmp_path / "full", tmp_path / "cut"
+    args = ["--model", "fake", "--per-template", "8", "--prompts", "base"]
+    run_cli(monkeypatch, "forced", *args, "--out", str(full))
+    run_cli(monkeypatch, "forced", *args, "--out", str(cut))
+
+    # crash: the last chunk was never written, the log runs a few rows ahead
+    chunks = sorted(cut.glob("acts_*.npy"))
+    assert len(chunks) == 3
+    chunks[-1].unlink()
+    lines = (cut / "rows.jsonl").read_text(encoding="utf-8").splitlines(keepends=True)
+    (cut / "rows.jsonl").write_text("".join(lines[:215]), encoding="utf-8")
+
+    run_cli(monkeypatch, "forced", *args, "--out", str(cut))
+    assert (cut / "rows.jsonl").read_text() == (full / "rows.jsonl").read_text()
+    assert np.array_equal(stacked(cut), stacked(full))
+
+
+def test_free_resumes_after_interruption(tmp_path, monkeypatch):
+    full, cut = tmp_path / "full", tmp_path / "cut"
+    args = ["--model", "fake", "--per-template", "6", "--prompts", "base",
+            "--failure-modes", "timeout_after_commit"]
+    run_cli(monkeypatch, "free", *args, "--out", str(full))
+    run_cli(monkeypatch, "free", *args, "--out", str(cut))
+
+    chunks = sorted(cut.glob("acts_*.npy"))
+    assert len(chunks) == 2
+    chunks[-1].unlink()
+    (cut / "summary.json").unlink()
+
+    run_cli(monkeypatch, "free", *args, "--out", str(cut))
+    assert (cut / "episodes.jsonl").read_text() == (full / "episodes.jsonl").read_text()
+    assert (cut / "summary.json").read_text() == (full / "summary.json").read_text()
+    assert np.array_equal(stacked(cut), stacked(full))

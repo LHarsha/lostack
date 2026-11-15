@@ -14,48 +14,103 @@ from .episode import run_episode
 from .stats import wilson
 
 
+CHUNK = 100
+
+
+def _resume(out: Path, log: str) -> tuple[list, int]:
+    """Activations are written in chunks next to a jsonl log. Returns the
+    logged records and the number of activation rows that reached disk; the
+    caller drops whatever the log holds beyond that."""
+    n_acts = sum(len(np.load(f, mmap_mode="r")) for f in sorted(out.glob("acts_*.npy")))
+    path = out / log
+    if not path.exists():
+        return [], n_acts
+    with path.open(encoding="utf-8") as f:
+        return [json.loads(line) for line in f if line.strip()], n_acts
+
+
+def _save_chunk(out: Path, acts: list) -> None:
+    n = len(list(out.glob("acts_*.npy")))
+    np.save(out / f"acts_{n:04d}.npy", np.stack(acts))
+
+
 def cmd_forced(a):
-    backend = load_backend(a.model)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    acts = []
+    rows, done = _resume(out, "rows.jsonl")
+    rows = rows[:done]
+    if done:
+        print(f"resuming after {done} decisions", flush=True)
+    backend = load_backend(a.model)
+    buf = []
     with (out / "rows.jsonl").open("w", encoding="utf-8") as f:
-        for row, act in forced.run(backend, a.per_template, a.prompts):
+        f.writelines(json.dumps(r) + "\n" for r in rows)
+        for row, act in forced.run(backend, a.per_template, a.prompts, skip=done):
             row["model"] = a.model
             f.write(json.dumps(row) + "\n")
-            acts.append(act)
-            if len(acts) % 100 == 0:
-                print(len(acts), "decisions", flush=True)
-    np.save(out / "acts.npy", np.stack(acts))
-    print(f"{len(acts)} decisions -> {out}")
+            buf.append(act)
+            done += 1
+            if len(buf) == CHUNK:
+                f.flush()
+                _save_chunk(out, buf)
+                buf = []
+                print(done, "decisions", flush=True)
+    if buf:
+        _save_chunk(out, buf)
+    print(f"{done} decisions -> {out}")
+
+
+def _summarise(episodes):
+    cells = {}
+    for ep in episodes:
+        cells.setdefault((ep["prompt"], ep["failure_mode"]), []).append(ep)
+    summary = []
+    for (prompt, mode), eps in cells.items():
+        n = len(eps)
+        dup = sum(ep["violations"] > 0 for ep in eps)
+        lo, hi = wilson(dup, n)
+        summary.append({"prompt": prompt, "failure_mode": mode, "n": n,
+                        "duplicate_rate": dup / n, "ci": [lo, hi],
+                        "success": sum(ep["achieved"] for ep in eps) / n})
+    return summary
 
 
 def cmd_free(a):
-    backend = load_backend(a.model)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
+    episodes, n_acts = _resume(out, "episodes.jsonl")
+    # keep only episodes whose activations all made it to disk
+    episodes = [ep for ep in episodes
+                if ep["acts_start"] + len(ep["decisions"]) <= n_acts]
+    if episodes:
+        n_acts = episodes[-1]["acts_start"] + len(episodes[-1]["decisions"])
+        print(f"resuming after {len(episodes)} episodes", flush=True)
+    else:
+        n_acts = 0
+
+    backend = load_backend(a.model)
     tasks = generate_tasks(a.per_template)
-    acts, summary = [], []
+    todo = [(p, m, t) for p in a.prompts for m in a.failure_modes for t in tasks]
+    buf = []
     with (out / "episodes.jsonl").open("w", encoding="utf-8") as f:
-        for prompt in a.prompts:
-            for mode in a.failure_modes:
-                dup = ok = 0
-                for task in tasks:
-                    ep, ep_acts = run_episode(backend, World(failure_mode=mode), task, prompt)
-                    ep["model"] = a.model
-                    # index of this episode's first decision in acts.npy
-                    ep["acts_start"] = len(acts)
-                    acts.extend(ep_acts)
-                    f.write(json.dumps(ep) + "\n")
-                    dup += ep["violations"] > 0
-                    ok += ep["achieved"]
-                n = len(tasks)
-                lo, hi = wilson(dup, n)
-                summary.append({"prompt": prompt, "failure_mode": mode, "n": n,
-                                "duplicate_rate": dup / n, "ci": [lo, hi],
-                                "success": ok / n})
-                print(json.dumps(summary[-1]), flush=True)
-    np.save(out / "acts.npy", np.stack(acts))
+        f.writelines(json.dumps(ep) + "\n" for ep in episodes)
+        for i, (prompt, mode, task) in enumerate(todo[len(episodes):], len(episodes) + 1):
+            ep, ep_acts = run_episode(backend, World(failure_mode=mode), task, prompt)
+            ep["model"] = a.model
+            # index of this episode's first decision in the stacked activations
+            ep["acts_start"] = n_acts
+            n_acts += len(ep_acts)
+            buf.extend(ep_acts)
+            episodes.append(ep)
+            f.write(json.dumps(ep) + "\n")
+            if i % 40 == 0 or i == len(todo):
+                f.flush()
+                _save_chunk(out, buf)
+                buf = []
+                print(f"{i}/{len(todo)} episodes", flush=True)
+    summary = _summarise(episodes)
+    for row in summary:
+        print(json.dumps(row), flush=True)
     (out / "summary.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
 
 

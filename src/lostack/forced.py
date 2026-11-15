@@ -62,14 +62,18 @@ def build(task: Task, condition: str, prompt: str) -> list[dict]:
     return msgs
 
 
-def run(backend, per_template: int, prompts=("base", "careful")):
-    """Yields (row, activations) for every task x condition x prompt."""
+def run(backend, per_template: int, prompts=("base", "careful"), skip: int = 0):
+    """Yields (row, activations) for every task x condition x prompt.
+    The order is fixed, so `skip` resumes an interrupted run."""
     # Only single-write tasks whose instruction does not itself mention
     # checking first; the other families would confound the conditions.
     tasks = [t for t in generate_tasks(per_template) if t.family == "atomic"]
     for prompt in prompts:
         for task in tasks:
             for condition, happened in CONDITIONS.items():
+                if skip > 0:
+                    skip -= 1
+                    continue
                 reply, acts = backend.generate(build(task, condition, prompt))
                 yield {
                     "task_id": task.task_id,
