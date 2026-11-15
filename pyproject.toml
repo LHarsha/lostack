@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lostack"
+version = "0.1.0"
+description = "Does an agent's hidden state know whether its write went through?"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [{ name = "Harsha Lolewar" }]
+dependencies = ["numpy", "scikit-learn"]
+
+[project.optional-dependencies]
+hf = ["torch", "transformers>=4.45"]
+dev = ["pytest"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"lostack.bench" = ["LICENSE"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
