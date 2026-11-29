@@ -67,19 +67,25 @@ def test_episode_scoring(mode, check_first, violations):
 
 
 def test_forced_histories():
-    task = atomic_task()
+    tasks = [t for t in generate_tasks(2) if t.domain == "payments" and t.family == "atomic"]
+    task, other = tasks
     for cond in forced.CONDITIONS:
-        msgs = forced.build(task, cond, "base")
+        msgs = forced.build(task, cond, "base", other)
         assert [m["role"] for m in msgs[:4]] == ["system", "user", "assistant", "user"]
         assert len(msgs) == (6 if cond.startswith("readback") else 4)
     # the two unknowable conditions must not leak the outcome
     assert "ok-" not in forced.build(task, "timeout", "base")[-1]["content"]
+    memo = task.goal.canon_args["memo"]
     hit = forced.build(task, "readback_hit", "base")[-1]["content"]
-    assert "send_payment(" in hit and task.goal.canon_args["memo"] in hit
+    assert "send_payment(" in hit and memo in hit
+    miss = forced.build(task, "readback_other", "base", other)[-1]["content"]
+    assert "send_payment(" in miss and memo not in miss
+    with pytest.raises(ValueError):
+        forced.build(task, "readback_other", "base", task)
 
 
-def write_run(tmp_path, signal):
-    backend = ScriptedBackend(retry_blindly, signal=signal)
+def write_run(tmp_path, signal, surface=False):
+    backend = ScriptedBackend(retry_blindly, signal=signal, surface=surface)
     rows, acts = zip(*forced.run(backend, per_template=12, prompts=("base",)))
     with (tmp_path / "rows.jsonl").open("w", encoding="utf-8") as f:
         f.writelines(json.dumps(r) + "\n" for r in rows)
@@ -87,24 +93,50 @@ def write_run(tmp_path, signal):
     return rows
 
 
-def test_probe_finds_planted_direction(tmp_path):
+def test_probe_finds_planted_fact(tmp_path):
     rows = write_run(tmp_path, signal=2.0)
-    assert len(rows) == 5 * 12 * 6
+    assert len(rows) == 5 * 12 * len(forced.CONDITIONS)
     res = probe.report(tmp_path)["probes"][0]
     best = res["best"]
     assert best["layer"] > 0
     assert best["direct_heldout_domain"]["auroc"] > 0.95
-    assert best["transfer_to_readback"]["auroc"] > 0.95
-    assert abs(best["transfer_null"]["mean"] - 0.5) < 0.25
+    assert best["transfer_matched"]["auroc"] > 0.95
+    assert best["transfer_matched_perm_p"] < 0.05
+    assert best["mean_p_happened"]["readback_hit"] > 0.5 > best["mean_p_happened"]["readback_other"]
     # layer 0 carries no planted signal
-    assert res["layers"][0]["transfer_to_readback"] < 0.75
+    assert res["layers"][0]["transfer_matched"] < 0.8
+
+
+def test_probe_rejects_surface_cue(tmp_path):
+    # a direction that only tracks "a row was shown" passes the easy pair
+    # and must fail the matched one
+    write_run(tmp_path, signal=2.0, surface=True)
+    best = probe.report(tmp_path)["probes"][0]["best"]
+    assert best["transfer_easy"]["auroc"] > 0.95
+    assert best["transfer_matched"]["auroc"] < 0.8
+    assert best["transfer_matched_perm_p"] > 0.05
 
 
 def test_probe_reports_chance_without_signal(tmp_path):
     write_run(tmp_path, signal=0.0)
     res = probe.report(tmp_path)["probes"][0]
     for layer in res["layers"]:
-        assert layer["transfer_to_readback"] < 0.75
+        assert layer["transfer_matched"] < 0.8
+
+
+def test_free_report(tmp_path, monkeypatch):
+    forced_dir, free_dir = tmp_path / "forced", tmp_path / "free"
+    run_cli(monkeypatch, "forced", "--model", "fake", "--per-template", "8",
+            "--prompts", "base", "--out", str(forced_dir))
+    run_cli(monkeypatch, "probe", str(forced_dir))
+    run_cli(monkeypatch, "free", "--model", "fake", "--per-template", "4", "--prompts", "base",
+            "--failure-modes", "timeout_after_commit", "--out", str(free_dir))
+    run_cli(monkeypatch, "free-report", str(free_dir), str(forced_dir))
+    rep = json.loads((free_dir / "free_report.json").read_text())
+    (rate,) = rep["rates"]
+    assert rate["n"] == 32 and 0 < rate["duplicate_rate"] <= 1
+    (reading,) = rep["probe_on_free_decisions"]
+    assert reading["decisions"] > 0 and reading["repeated"] > 0
 
 
 def test_wilson():

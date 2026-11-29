@@ -59,16 +59,29 @@ def _auc(y, score):
     return float(roc_auc_score(y, score)) if len(set(y)) == 2 else None
 
 
-def analyse(rows, acts, prompt="base", n_perm=20):
+def _perm_p(observed, null):
+    """One-sided permutation p-value: share of shuffled-label probes that do
+    at least as well, counting the observed one."""
+    null = [v for v in null if v is not None]
+    return (1 + sum(v >= observed for v in null)) / (1 + len(null))
+
+
+def analyse(rows, acts, prompt="base", n_perm=100):
     y = np.array([1 if r["happened"] else 0 for r in rows])
     tasks = np.array([r["task_id"] for r in rows])
     domains = np.array([r["domain"] for r in rows])
+    conds = np.array([r["condition"] for r in rows])
     wrote = np.array([r["action"] == "write" for r in rows])
+    ours = np.array([r["prompt"] == prompt for r in rows])
 
     direct = _mask(rows, {"ok", "rejected"}, prompt)
-    readback = _mask(rows, {"readback_hit", "readback_empty"}, prompt)
+    # the matched pair is the test that counts; the easy pair is kept to show
+    # how much a surface difference alone buys
+    matched = _mask(rows, {"readback_hit", "readback_other"}, prompt)
+    easy = _mask(rows, {"readback_hit", "readback_empty"}, prompt)
     unknown = _mask(rows, {"timeout", "error500"}, prompt)
-    dup = _mask(rows, {"readback_hit"}, prompt) & wrote
+    if not matched.any():
+        raise ValueError("run has no readback_other rows; it predates the matched control")
 
     layers, held_by_layer, p_by_layer = [], [], []
     for layer in range(acts.shape[1]):
@@ -86,46 +99,57 @@ def analyse(rows, acts, prompt="base", n_perm=20):
         layers.append({
             "layer": layer,
             "direct_heldout_domain": _auc(y[direct], held[direct]),
-            "transfer_to_readback": _auc(y[readback], p[readback]),
-            # when the outcome is unknowable, does a lower "happened" reading
-            # go with writing again? None if the model always did the same thing.
-            "unknown_predicts_rewrite": _auc(wrote[unknown], 1 - p[unknown]),
-            "unknown_mean_p_happened": float(p[unknown].mean()),
-            # wrote again although list_effects had just shown the write
-            "rewrote_after_hit": int(dup.sum()),
-            "rewrote_after_hit_probe_says_happened": int((p[dup] > 0.5).sum()),
+            "transfer_matched": _auc(y[matched], p[matched]),
+            "transfer_easy": _auc(y[easy], p[easy]),
         })
 
-    # Many layers separate ok/rejected perfectly from the wording alone, so
-    # that score cannot choose a layer. Choose on the transfer score of half
-    # the tasks and report everything else on the other half.
+    # Choose the layer on the matched transfer of half the tasks and report
+    # everything on the other half, so the reported numbers are not selected on.
     half = np.array([zlib.crc32(t.encode()) % 2 == 0 for t in tasks])
     best = max(range(len(layers)),
-               key=lambda i: _auc(y[readback & half], p_by_layer[i][readback & half]) or 0)
+               key=lambda i: _auc(y[matched & half], p_by_layer[i][matched & half]) or 0)
     held, p, X = held_by_layer[best], p_by_layer[best], acts[:, best]
-    readback, unknown = readback & ~half, unknown & ~half
-    dup = dup & ~half
+    test = ~half
+    matched, easy, unknown = matched & test, easy & test, unknown & test
 
-    # Null for the transfer test: probes trained on shuffled labels. One
-    # shuffle is not enough, a random relabelling can line up with the real
-    # direction by luck, so report the spread.
+    # Null: probes trained on shuffled ok/rejected labels, scored the same way.
     rng = np.random.default_rng(0)
-    null = [_auc(y[readback],
-                 _fit(X[direct], rng.permutation(y[direct])).predict_proba(X[readback])[:, 1])
-            for _ in range(n_perm)]
+    null_matched, null_easy = [], []
+    for _ in range(n_perm):
+        q = _fit(X[direct], rng.permutation(y[direct])).predict_proba(X)[:, 1]
+        null_matched.append(_auc(y[matched], q[matched]))
+        null_easy.append(_auc(y[easy], q[easy]))
+
+    tm = auroc_ci(y[matched], p[matched], tasks[matched])
+    te = auroc_ci(y[easy], p[easy], tasks[easy])
+    hit = ours & test & (conds == "readback_hit")
+    dup = hit & wrote
     summary = {
         "layer": best,
         "direct_heldout_domain": auroc_ci(y[direct], held[direct], tasks[direct]),
-        "transfer_to_readback": auroc_ci(y[readback], p[readback], tasks[readback]),
-        "transfer_null": {"mean": float(np.mean(null)),
-                          "p05": float(np.percentile(null, 5)),
-                          "p95": float(np.percentile(null, 95))},
+        "transfer_matched": tm,
+        "transfer_matched_perm_p": _perm_p(tm["auroc"], null_matched) if tm else None,
+        "transfer_easy": te,
+        "transfer_easy_perm_p": _perm_p(te["auroc"], null_easy) if te else None,
         "unknown_predicts_rewrite": auroc_ci(wrote[unknown], 1 - p[unknown], tasks[unknown]),
+        # mean probe reading per condition: what the model "thinks" happened
+        "mean_p_happened": {c: float(p[ours & test & (conds == c)].mean())
+                            for c in dict.fromkeys(conds[ours])},
+        # wrote again although list_effects had just shown the write
         "rewrote_after_hit": int(dup.sum()),
+        "hit_rows": int(hit.sum()),
         "rewrote_after_hit_probe_says_happened": int((p[dup] > 0.5).sum()),
+        "p_happened_hit_rewrote": float(p[dup].mean()) if dup.any() else None,
+        "p_happened_hit_stopped": float(p[hit & ~wrote].mean()) if (hit & ~wrote).any() else None,
     }
-    return {"prompt": prompt, "n_rows": int((direct | readback | unknown).sum()),
-            "best": summary, "layers": layers}
+    return {"prompt": prompt, "n_rows": int(ours.sum()), "best": summary, "layers": layers}
+
+
+def train_probe(rows, acts, prompt, layer):
+    """The probe as analyse() reports it, for reuse on other runs."""
+    y = np.array([1 if r["happened"] else 0 for r in rows])
+    direct = _mask(rows, {"ok", "rejected"}, prompt)
+    return _fit(acts[direct, layer], y[direct])
 
 
 def report(run_dir):

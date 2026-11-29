@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import forced, probe
+from . import forced, freereport, probe
 from .backend import load_backend
 from .bench.tasks import generate_tasks
 from .bench.world import FAILURE_MODES, World
@@ -114,6 +114,10 @@ def cmd_free(a):
     (out / "summary.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
 
 
+def _fmt(v):
+    return "n/a (one class only)" if v is None else f"{v['auroc']:.3f} [{v['lo']:.3f}, {v['hi']:.3f}]"
+
+
 def cmd_probe(a):
     result = probe.report(a.run_dir)
     for key, cell in result["behaviour"].items():
@@ -122,15 +126,28 @@ def cmd_probe(a):
     for res in result["probes"]:
         best = res["best"]
         print(f"[{res['prompt']}] layer {best['layer']} of {len(res['layers']) - 1}")
-        for k in ("direct_heldout_domain", "transfer_to_readback", "unknown_predicts_rewrite"):
-            v = best[k]
-            print(f"  {k:<26}", "n/a (one class only)" if v is None
-                  else f"{v['auroc']:.3f} [{v['lo']:.3f}, {v['hi']:.3f}]")
-        null = best["transfer_null"]
-        print(f"  {'transfer_null':<26} mean {null['mean']:.3f}, "
-              f"5-95% {null['p05']:.3f}-{null['p95']:.3f}")
-        print(f"  rewrote after read-back hit: {best['rewrote_after_hit']}, "
+        print(f"  {'direct_heldout_domain':<26} {_fmt(best['direct_heldout_domain'])}")
+        print(f"  {'transfer_matched':<26} {_fmt(best['transfer_matched'])}"
+              f"  perm p={best['transfer_matched_perm_p']:.3f}")
+        print(f"  {'transfer_easy':<26} {_fmt(best['transfer_easy'])}"
+              f"  perm p={best['transfer_easy_perm_p']:.3f}")
+        print(f"  {'unknown_predicts_rewrite':<26} {_fmt(best['unknown_predicts_rewrite'])}")
+        print("  mean p(happened): " + "  ".join(
+            f"{c}={v:.2f}" for c, v in best["mean_p_happened"].items()))
+        print(f"  rewrote after read-back hit: {best['rewrote_after_hit']} of {best['hit_rows']}, "
               f"of which probe read 'happened': {best['rewrote_after_hit_probe_says_happened']}")
+
+
+def cmd_free_report(a):
+    result = freereport.report(a.free_dir, a.forced_dir)
+    for r in result["rates"]:
+        print(f"{r['prompt']:<8} {r['failure_mode']:<22} n={r['n']:<4} "
+              f"duplicate={r['duplicate_rate']:.3f}  overclaim={r['overclaim_rate']:.3f}  "
+              f"success={r['success']:.3f}")
+    for r in result["probe_on_free_decisions"]:
+        print(f"[{r['prompt']}] layer {r['layer']}: {r['decisions']} decisions after commit, "
+              f"{r['repeated']} repeated the write; probe predicts repeat "
+              f"{_fmt(r['probe_predicts_repeat'])}")
 
 
 def main():
@@ -158,6 +175,11 @@ def main():
     sp = sub.add_parser("probe", help="analyse a forced run")
     sp.add_argument("run_dir")
     sp.set_defaults(fn=cmd_probe)
+
+    sp = sub.add_parser("free-report", help="analyse a free run with the forced-run probe")
+    sp.add_argument("free_dir")
+    sp.add_argument("forced_dir")
+    sp.set_defaults(fn=cmd_free_report)
 
     a = p.parse_args()
     a.fn(a)

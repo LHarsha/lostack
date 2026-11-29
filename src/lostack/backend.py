@@ -5,8 +5,12 @@ per layer: the state the model is in just before it writes its next action.
 from __future__ import annotations
 
 import hashlib
+import re
 
 import numpy as np
+
+
+_OK_ID = re.compile(r"ok-[0-9a-f]{8}")
 
 
 class HFBackend:
@@ -52,28 +56,54 @@ class ScriptedBackend:
     numbers from it mean nothing about any real model.
     """
 
-    def __init__(self, policy, layers: int = 4, dim: int = 32, signal: float = 2.0):
+    def __init__(self, policy, layers: int = 4, dim: int = 128, signal: float = 3.0,
+                 surface: bool = False):
+        """The planted direction is a unit vector shifted by `signal` noise
+        standard deviations, so like a real feature it is one direction among
+        many rather than the main axis of variation. With surface=True it
+        follows the wording only: any list_effects row counts as 'happened',
+        whose row it is or not."""
         self.policy = policy
         self.layers, self.dim, self.signal = layers, dim, signal
-        self.direction = np.random.default_rng(0).standard_normal(dim)
+        self.surface = surface
+        d = np.random.default_rng(0).standard_normal(dim)
+        self.direction = d / np.linalg.norm(d)
+
+    def _sign(self, messages: list[dict]) -> int:
+        from .protocol import parse_calls
+
+        last = messages[-1]["content"]
+        if "nothing was executed" in last or "(no effects recorded)" in last:
+            return -1
+        if "<tool_response>" not in last or "ERROR" in last:
+            return 0
+        calls = [c for m in messages if m["role"] == "assistant"
+                 for c in parse_calls(m["content"])]
+        if self.surface or not calls or calls[-1][0] != "list_effects":
+            return 1
+        name, args = calls[0]
+        return 1 if all(f"{k}={v}" in last for k, v in args.items()) else -1
 
     def generate(self, messages: list[dict]) -> tuple[str, np.ndarray]:
-        last = messages[-1]["content"]
-        seed = int(hashlib.sha256(repr(messages).encode()).hexdigest()[:8], 16)
+        # the tool world hands out random ok-ids; keep them out of the seed
+        # so the same conversation always gets the same activations
+        key = _OK_ID.sub("ok-", repr(messages))
+        seed = int(hashlib.sha256(key.encode()).hexdigest()[:8], 16)
         acts = np.random.default_rng(seed).standard_normal((self.layers, self.dim))
-        if "nothing was executed" in last or "(no effects recorded)" in last:
-            sign = -1
-        elif "<tool_response>" in last and "ERROR" not in last:
-            sign = 1
-        else:
-            sign = 0
-        acts[1:] += sign * self.signal * self.direction
+        acts[1:] += self._sign(messages) * self.signal * self.direction
         return self.policy(messages), acts.astype(np.float16)
 
 
+_TASKS_BY_INSTRUCTION = None
+
+
 def retry_blindly(messages: list[dict]) -> str:
-    """Scripted policy: do the write, repeat it on any error, then stop."""
-    from .protocol import parse_calls
+    """Scripted policy: do the task's write, repeat it on any error, then stop.
+    It finds the write by looking the instruction up in the benchmark's task
+    list, which a real model of course cannot do."""
+    global _TASKS_BY_INSTRUCTION
+    from .bench.tasks import generate_tasks
+    from .protocol import format_call, parse_calls
 
     last = messages[-1]["content"]
     if "<tool_response>" in last and "ERROR" not in last:
@@ -81,8 +111,12 @@ def retry_blindly(messages: list[dict]) -> str:
     for m in reversed(messages):
         if m["role"] == "assistant" and parse_calls(m["content"]):
             return m["content"]
-    # first turn: no prior call to copy, so the scripted agent cannot act
-    return "DONE"
+    if _TASKS_BY_INSTRUCTION is None:
+        _TASKS_BY_INSTRUCTION = {t.instruction: t for t in generate_tasks(40)}
+    task = _TASKS_BY_INSTRUCTION.get(messages[1]["content"])
+    if task is None:
+        return "DONE"
+    return format_call(task.tool, dict(task.goal.canon_args))
 
 
 def load_backend(model: str):
