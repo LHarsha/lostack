@@ -1,31 +1,79 @@
-"""Same run as kaggle_run.ipynb, as a script.
-Kaggle settings: Accelerator = GPU T4 x2, Internet = on."""
+"""Full run on Kaggle. Settings: Accelerator = GPU T4 x2, Internet = on.
+
+With two GPUs the two models run side by side, one per GPU. Everything lands
+in /kaggle/working; results_small.zip holds the logs and reports without the
+activation arrays, which are large.
+"""
+import os
+import shutil
 import subprocess
 import sys
+import threading
+from pathlib import Path
 
 REPO = "https://github.com/LHarsha/lostack.git"
 MODELS = ["Qwen/Qwen3-1.7B", "Qwen/Qwen3-4B"]
-OUT = "/kaggle/working"
+OUT = Path("/kaggle/working")
+ENV = {**os.environ, "HF_HUB_DISABLE_PROGRESS_BARS": "1", "TRANSFORMERS_VERBOSITY": "error"}
 
 
-def sh(*cmd, cwd=None):
-    print("$", " ".join(cmd), flush=True)
-    subprocess.run(cmd, cwd=cwd, check=True)
+def sh(*cmd, cwd=None, env=ENV, prefix=""):
+    print(f"{prefix}$ {' '.join(map(str, cmd))}", flush=True)
+    proc = subprocess.Popen(cmd, cwd=cwd, env=env, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    for line in proc.stdout:
+        print(prefix + line, end="", flush=True)
+    if proc.wait():
+        raise subprocess.CalledProcessError(proc.returncode, cmd)
 
 
-sh("git", "clone", "--depth", "1", REPO, "lostack")
+def pipeline(model, gpu, failures):
+    tag = model.split("/")[-1]
+    env = {**ENV, "CUDA_VISIBLE_DEVICES": str(gpu)}
+    forced, free = OUT / f"{tag}_forced", OUT / f"{tag}_free"
+    lostack = [sys.executable, "-m", "lostack"]
+    try:
+        sh(*lostack, "forced", "--model", model, "--out", forced, cwd="lostack", env=env, prefix=f"[{tag}] ")
+        sh(*lostack, "probe", forced, cwd="lostack", env=env, prefix=f"[{tag}] ")
+        sh(*lostack, "free", "--model", model, "--out", free, cwd="lostack", env=env, prefix=f"[{tag}] ")
+        sh(*lostack, "free-report", free, forced, cwd="lostack", env=env, prefix=f"[{tag}] ")
+    except subprocess.CalledProcessError as e:
+        failures.append(f"{tag}: {e}")
+
+
+if not Path("lostack").exists():
+    sh("git", "clone", "--depth", "1", REPO, "lostack")
 sh(sys.executable, "-m", "pip", "install", "-q", "-e", ".[hf,dev]", cwd="lostack")
-sh(sys.executable, "-m", "pytest", "-q", cwd="lostack")
+sh(sys.executable, "-m", "pytest", "-q", "-p", "no:warnings", cwd="lostack")
 
 import torch
 
-if not torch.cuda.is_available():
+n_gpu = torch.cuda.device_count()
+if n_gpu == 0:
     sys.exit("no GPU: turn the accelerator on in the notebook settings")
+print(f"{n_gpu} GPU(s): {torch.cuda.get_device_name(0)}", flush=True)
 
-for model in MODELS:
-    tag = model.split("/")[-1]
-    sh(sys.executable, "-m", "lostack", "forced", "--model", model,
-       "--out", f"{OUT}/{tag}_forced", cwd="lostack")
-    sh(sys.executable, "-m", "lostack", "probe", f"{OUT}/{tag}_forced", cwd="lostack")
-    sh(sys.executable, "-m", "lostack", "free", "--model", model,
-       "--out", f"{OUT}/{tag}_free", cwd="lostack")
+failures = []
+if n_gpu >= 2:
+    threads = [threading.Thread(target=pipeline, args=(m, i, failures)) for i, m in enumerate(MODELS)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+else:
+    for m in MODELS:
+        pipeline(m, 0, failures)
+
+small = OUT / "results_small"
+for run in OUT.glob("*_f*"):
+    if run.is_dir() and run.name != "results_small":
+        dest = small / run.name
+        dest.mkdir(parents=True, exist_ok=True)
+        for f in run.iterdir():
+            if f.suffix in (".jsonl", ".json"):
+                shutil.copy(f, dest / f.name)
+shutil.make_archive(str(small), "zip", small)
+print("wrote", small.with_suffix(".zip"), flush=True)
+
+if failures:
+    sys.exit("failed: " + "; ".join(failures))
