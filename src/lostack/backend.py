@@ -21,7 +21,14 @@ class HFBackend:
 
         self.torch = torch
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        dtype = torch.bfloat16 if self.device == "cuda" else torch.float32
+        if self.device == "cpu":
+            dtype = torch.float32
+        elif torch.cuda.get_device_capability()[0] >= 8:
+            dtype = torch.bfloat16
+        else:
+            # T4 and P100 have no native bf16, and fp32 for the 4B model
+            # does not fit in 16 GB
+            dtype = torch.float16
         self.tok = AutoTokenizer.from_pretrained(model_id)
         # the keyword was renamed from torch_dtype in transformers 5
         kw = "dtype" if int(transformers.__version__.split(".")[0]) >= 5 else "torch_dtype"
