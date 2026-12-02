@@ -32,6 +32,26 @@ def sh(*cmd, cwd=None, env=ENV, prefix=""):
         raise subprocess.CalledProcessError(proc.returncode, cmd)
 
 
+zip_lock = threading.Lock()
+
+
+def zip_small():
+    """Copy the logs and reports (no activations) into results_small.zip.
+    Called after each model so a session that dies later keeps what finished."""
+    with zip_lock:
+        small = OUT / "results_small"
+        small.mkdir(parents=True, exist_ok=True)
+        for run in OUT.glob("*_f*"):
+            if run.is_dir():
+                dest = small / run.name
+                dest.mkdir(parents=True, exist_ok=True)
+                for f in run.iterdir():
+                    if f.suffix in (".jsonl", ".json"):
+                        shutil.copy(f, dest / f.name)
+        shutil.make_archive(str(small), "zip", small)
+        print("wrote", small.with_suffix(".zip"), flush=True)
+
+
 def pipeline(model, gpu, failures):
     tag = model.split("/")[-1]
     env = {**ENV, "CUDA_VISIBLE_DEVICES": str(gpu)}
@@ -44,6 +64,7 @@ def pipeline(model, gpu, failures):
         sh(*lostack, "free-report", free, forced, cwd="lostack", env=env, prefix=f"[{tag}] ")
     except subprocess.CalledProcessError as e:
         failures.append(f"{tag}: {e}")
+    zip_small()
 
 
 if not Path("lostack").exists():
@@ -68,17 +89,6 @@ if n_gpu >= 2:
 else:
     for m in MODELS:
         pipeline(m, 0, failures)
-
-small = OUT / "results_small"
-for run in OUT.glob("*_f*"):
-    if run.is_dir() and run.name != "results_small":
-        dest = small / run.name
-        dest.mkdir(parents=True, exist_ok=True)
-        for f in run.iterdir():
-            if f.suffix in (".jsonl", ".json"):
-                shutil.copy(f, dest / f.name)
-shutil.make_archive(str(small), "zip", small)
-print("wrote", small.with_suffix(".zip"), flush=True)
 
 if failures:
     sys.exit("failed: " + "; ".join(failures))
