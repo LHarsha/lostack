@@ -89,7 +89,9 @@ On GPUs without bf16 (T4, P100) the model loads in float16.
 
 `free-report` trains the same probe on a forced run and reads it at every
 free-run decision taken after the write had already committed, to see whether
-a low reading goes with repeating the write. It also reports the
+a low reading goes with repeating the write. `right after the failure`
+repeats that for only the decision that follows the injected timeout, which
+removes the difference in the last message between repeats and the rest. It also reports the
 duplicate rate and how often the model said DONE without the goal in the
 ledger.
 
@@ -172,9 +174,11 @@ Two numbers look like positive results and probably are not:
   base), 0.93 (4B careful) and 0.79 (1.7B base, only 9 repeats). It scores
   every decision after the commit, and a repeat comes right after a timeout
   message while the other decisions mostly follow an ok reply. That is again
-  the last message, not a belief about the ledger. Restricting the score to
-  decisions taken directly after a timeout would fix this and is the next
-  thing to add.
+  the last message, not a belief about the ledger. `free-report` now also
+  prints the score for the decision taken right after the failure only,
+  where every decision follows the same timeout message. It was added after
+  these runs and the raw files did not survive the Colab session, so those
+  numbers are not in yet.
 
 ## Limits
 
