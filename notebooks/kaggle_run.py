@@ -1,8 +1,13 @@
-"""Full run on Kaggle. Settings: Accelerator = GPU T4 x2, Internet = on.
+"""Full run on a GPU notebook (Kaggle or Colab).
 
-With two GPUs the two models run side by side, one per GPU. Everything lands
-in /kaggle/working; results_small.zip holds the logs and reports without the
-activation arrays, which are large.
+Kaggle: Accelerator = GPU T4 x2, Internet = on. With two GPUs the two models
+run side by side, one per GPU.
+
+Colab: mount Drive and set LOSTACK_OUT to a folder on it, so a dropped
+session can be resumed by running the same cell again.
+
+results_small.zip holds the logs and reports without the activation arrays,
+which are large.
 """
 import os
 import shutil
@@ -13,7 +18,7 @@ from pathlib import Path
 
 REPO = "https://github.com/LHarsha/lostack.git"
 MODELS = ["Qwen/Qwen3-1.7B", "Qwen/Qwen3-4B"]
-OUT = Path("/kaggle/working")
+OUT = Path(os.environ.get("LOSTACK_OUT", "/kaggle/working"))
 ENV = {**os.environ, "HF_HUB_DISABLE_PROGRESS_BARS": "1", "TRANSFORMERS_VERBOSITY": "error"}
 
 
