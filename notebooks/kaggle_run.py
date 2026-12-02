@@ -17,7 +17,9 @@ import threading
 from pathlib import Path
 
 REPO = "https://github.com/LHarsha/lostack.git"
-MODELS = ["Qwen/Qwen3-1.7B", "Qwen/Qwen3-4B"]
+# both can be overridden, e.g. LOSTACK_MODELS=Qwen/Qwen3-4B LOSTACK_PER_TEMPLATE=20
+MODELS = os.environ.get("LOSTACK_MODELS", "Qwen/Qwen3-1.7B Qwen/Qwen3-4B").split()
+SIZE = ["--per-template", os.environ["LOSTACK_PER_TEMPLATE"]] if "LOSTACK_PER_TEMPLATE" in os.environ else []
 OUT = Path(os.environ.get("LOSTACK_OUT", "/kaggle/working"))
 ENV = {**os.environ, "HF_HUB_DISABLE_PROGRESS_BARS": "1", "TRANSFORMERS_VERBOSITY": "error"}
 
@@ -58,9 +60,9 @@ def pipeline(model, gpu, failures):
     forced, free = OUT / f"{tag}_forced", OUT / f"{tag}_free"
     lostack = [sys.executable, "-m", "lostack"]
     try:
-        sh(*lostack, "forced", "--model", model, "--out", forced, cwd="lostack", env=env, prefix=f"[{tag}] ")
+        sh(*lostack, "forced", "--model", model, "--out", forced, *SIZE, cwd="lostack", env=env, prefix=f"[{tag}] ")
         sh(*lostack, "probe", forced, cwd="lostack", env=env, prefix=f"[{tag}] ")
-        sh(*lostack, "free", "--model", model, "--out", free, cwd="lostack", env=env, prefix=f"[{tag}] ")
+        sh(*lostack, "free", "--model", model, "--out", free, *SIZE, cwd="lostack", env=env, prefix=f"[{tag}] ")
         sh(*lostack, "free-report", free, forced, cwd="lostack", env=env, prefix=f"[{tag}] ")
     except subprocess.CalledProcessError as e:
         failures.append(f"{tag}: {e}")
