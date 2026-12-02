@@ -148,6 +148,11 @@ def cmd_free_report(a):
         print(f"[{r['prompt']}] layer {r['layer']}: {r['decisions']} decisions after commit, "
               f"{r['repeated']} repeated the write; probe predicts repeat "
               f"{_fmt(r['probe_predicts_repeat'])}")
+        a = r["right_after_failure"]
+        if a:
+            print(f"  right after the failure: {a['decisions']} decisions, "
+                  f"{a['repeated']} repeated; probe predicts repeat "
+                  f"{_fmt(a['probe_predicts_repeat'])}")
 
 
 def main():

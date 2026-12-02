@@ -137,6 +137,16 @@ def test_free_report(tmp_path, monkeypatch):
     assert rate["n"] == 32 and 0 < rate["duplicate_rate"] <= 1
     (reading,) = rep["probe_on_free_decisions"]
     assert reading["decisions"] > 0 and reading["repeated"] > 0
+    after = reading["right_after_failure"]
+    assert 0 < after["decisions"] <= rate["n"]
+
+
+def test_first_after_failure():
+    from lostack.freereport import first_after_failure
+    d = lambda *calls: {"calls": list(calls)}
+    assert first_after_failure([d("list_effects"), d("send_payment"), d("send_payment"), d()]) == 2
+    assert first_after_failure([d("list_effects"), d()]) is None
+    assert first_after_failure([d("send_payment")]) is None
 
 
 def test_wilson():
